@@ -1,0 +1,526 @@
+# The pipeline of a library repository, as abstractions-conventions-library describes it: copy it, fill in the values marked TODO (the names, the feeds,
+# the packages, the documentation library), and leave the rest as it is. It is the pipeline of Abstractions.Build, which runs; the stable branch is main
+# (replace refs/heads/main with refs/heads/master where that is the stable branch). Leave out the stage NuGetOrg for packages only on the organization's
+# feeds, and the steps UseNode@1 in a repository without npm (no Abstractions.Build.Npm, no build tests that run npm).
+#
+# Every branch is built, packed and tested (the stage BuildAndTest), so that a problem of packing shows on a feature branch and in a pull request, not
+# after the merge. Five branches publish (RELEASING.md):
+# - alpha, beta, preview and release-candidate publish prereleases (1.0.0-beta.12) of every package to the public feed, and the documentation package to
+#   the feed of the documentation;
+# - main publishes the stable version there, and tags it v<version>;
+# - from preview on (preview, release-candidate and main), the packages of nugetOrgPackages also go to nuget.org; alpha and beta stay on the public feed,
+#   as a version on nuget.org can only be unlisted, never deleted.
+# Pull requests are not triggered from here: the build validation policy of main runs this pipeline.
+trigger:
+  branches:
+    include:
+    - '*'
+
+variables:
+  # TODO the version: major and minor, on each branch
+  major: '1'
+  minor: '0'
+  configuration: 'Release'
+  # TODO the package whose versions on the public feed decide whether a prerelease is published: every package of the repository has the same version
+  packageName: 'Example.Package'
+  # TODO the public feed (project id/feed id, which the feed's settings show) and its NuGet index
+  publicFeed: '<project-id>/<feed-id>'
+  feedIndex: 'https://pkgs.dev.azure.com/<organization>/<project>/_packaging/<feed>/nuget/v3/index.json'
+  # TODO the feed of the documentation, which the documentation package is pushed to, and nothing else
+  documentationFeed: '<project-id>/<feed-id>'
+  # TODO the packages that go to nuget.org, from preview on, by their ids, separated by ;
+  nugetOrgPackages: 'Example.Package'
+  # what goes into the packages, separated by spaces: the projects in src/ (with what they pack), the agent skills, the READMEs, and the build settings and
+  # versions of the root. A version is published only when one of them changed (the decide step), not for a change to the docs, the tests or the tools
+  # alone; the documentation package is published with the packages, as it depends on their version, so a change to the guide alone waits for the next
+  # change to them. TODO add what else the packages pack (as assets/); versions that only a tool or a site uses go in a Directory.Packages.props of
+  # its own folder, which imports the root's, so that a change to them is not one to the packages
+  packagedPaths: 'src skills docs/packages Directory.Build.props Directory.Build.targets Directory.Packages.props'
+  ${{ if eq(variables['Build.SourceBranch'], 'refs/heads/alpha') }}:
+    channel: alpha
+    channelRevision: $[counter(format('{0}.{1}-alpha', variables['major'], variables['minor']), 1)]
+  ${{ elseif eq(variables['Build.SourceBranch'], 'refs/heads/beta') }}:
+    channel: beta
+    channelRevision: $[counter(format('{0}.{1}-beta', variables['major'], variables['minor']), 1)]
+  ${{ elseif eq(variables['Build.SourceBranch'], 'refs/heads/preview') }}:
+    channel: preview
+    channelRevision: $[counter(format('{0}.{1}-preview', variables['major'], variables['minor']), 1)]
+  ${{ elseif eq(variables['Build.SourceBranch'], 'refs/heads/release-candidate') }}:
+    channel: rc
+    channelRevision: $[counter(format('{0}.{1}-rc', variables['major'], variables['minor']), 1)]
+  ${{ else }}:
+    channel: ''
+    channelRevision: '0'
+  publishPackages: $[or(eq(variables['Build.SourceBranch'], 'refs/heads/main'), eq(variables['Build.SourceBranch'], 'refs/heads/alpha'), eq(variables['Build.SourceBranch'], 'refs/heads/beta'), eq(variables['Build.SourceBranch'], 'refs/heads/preview'), eq(variables['Build.SourceBranch'], 'refs/heads/release-candidate'))]
+  publishToNuGetOrg: $[or(eq(variables['Build.SourceBranch'], 'refs/heads/main'), eq(variables['Build.SourceBranch'], 'refs/heads/preview'), eq(variables['Build.SourceBranch'], 'refs/heads/release-candidate'))]
+
+name: 'tmp-$(Build.SourceBranchName)-$(Build.BuildId)'
+
+stages:
+- stage: BuildAndTest
+  displayName: 'Build and test'
+  jobs:
+  - job: NameRun
+    displayName: 'Name feature run'
+    condition: ne(variables['publishPackages'], 'True')
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+    - checkout: none
+    - bash: |
+        set -euo pipefail
+        branch="${BUILD_SOURCEBRANCH#refs/heads/}"
+        branch="${branch//\//-}"
+        echo "##vso[build.updatebuildnumber]${branch}-${BUILD_BUILDID}"
+      displayName: 'Set run name from the full branch'
+      env:
+        BUILD_SOURCEBRANCH: $(Build.SourceBranch)
+        BUILD_BUILDID: $(Build.BuildId)
+
+  # main takes pull requests from release-candidate and release/ branches, and from branches made from main that keep its version (RELEASING.md). The
+  # build validation policy of main runs this
+  - job: PullRequestSource
+    displayName: 'Check the source of a pull request to main'
+    condition: and(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['System.PullRequest.TargetBranch'], 'refs/heads/main'))
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+    - checkout: self
+      fetchDepth: 0
+      persistCredentials: true
+    - bash: |
+        set -euo pipefail
+        source="${SOURCE_BRANCH#refs/heads/}"
+        case "$SOURCE_BRANCH" in
+          refs/heads/release-candidate|refs/heads/release/*)
+            echo "Pull request from $source to main: a release"
+            exit 0 ;;
+        esac
+        git fetch --quiet origin "+refs/heads/main:refs/remotes/origin/main"
+        version() {
+          git show "$1:azure-pipelines.yml" | sed -nE "s/^  (major|minor): '([0-9]+)'.*/\2/p" | paste -sd. -
+        }
+        failed=false
+        # a branch other than a release one leads to the next patch of main's version
+        if [ "$(version "$SOURCE_COMMIT")" != "$(version origin/main)" ]; then
+          echo "##vso[task.logissue type=error]$source is on version $(version "$SOURCE_COMMIT") and main on $(version origin/main). Only release-candidate and release/ branches change the version of main. See RELEASING.md."
+          failed=true
+        fi
+        # and is made from main: none of its commits are on a prerelease branch, which has changes that are not released yet
+        for branch in alpha beta preview release-candidate; do
+          if ! git fetch --quiet origin "+refs/heads/$branch:refs/remotes/origin/$branch" 2>/dev/null; then
+            continue
+          fi
+          shared=$(comm -12 <(git rev-list "$SOURCE_COMMIT" ^origin/main | sort) <(git rev-list "origin/$branch" ^origin/main | sort))
+          if [ -n "$shared" ]; then
+            echo "##vso[task.logissue type=error]$source has $(echo "$shared" | wc -l) commits that are on $branch, as $(echo "$shared" | head -1 | cut -c1-10). A branch to main is made from main, and is merged into the prerelease branches after its pull request is completed. See RELEASING.md."
+            failed=true
+          fi
+        done
+        if [ "$failed" = true ]; then
+          exit 1
+        fi
+        echo "Pull request from $source to main, made from main on version $(version origin/main)"
+      displayName: 'Require a release, or a branch made from main'
+      env:
+        SOURCE_BRANCH: $(System.PullRequest.SourceBranch)
+        SOURCE_COMMIT: $(System.PullRequest.SourceCommitId)
+
+  # on every branch; the stage Publish publishes only from the five
+  - job: Pack
+    displayName: 'Pack NuGet packages'
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+    - checkout: self
+      fetchDepth: 0
+      fetchTags: true
+      persistCredentials: true
+    # The patch is one more than the highest v<major>.<minor>.<n> tag, and 0 for a new minor version, which has no tag yet
+    - bash: |
+        set -euo pipefail
+        git fetch --tags origin
+        released=$(
+          git tag -l "v${MAJOR}.${MINOR}.*" \
+            | grep -E "^v${MAJOR}\\.${MINOR}\\.[0-9]+$" \
+            | sed -E 's/.*\.([0-9]+)$/\1/' \
+            | sort -n | tail -1 || true
+        )
+        if [ -z "$released" ]; then
+          next=0
+        else
+          next=$((released + 1))
+        fi
+        echo "Released revision: ${released:-none}"
+        if [ -n "$CHANNEL" ]; then
+          case "$CHANNEL" in
+            alpha) offset=0 ;;
+            beta) offset=16000 ;;
+            preview) offset=32000 ;;
+            rc) offset=48000 ;;
+            *) echo "Unknown channel: $CHANNEL" >&2; exit 1 ;;
+          esac
+          # each channel has 16000 revisions, so that an alpha never passes the betas of its version (the order that code comparing assembly
+          # versions relies on, as an ORM that upgrades a database), and rc stays below the release's 65534
+          # (taken over from offsets a thousand apart: change them when the version moves, not between the prereleases of one version)
+          if [ "$CHANNEL_REVISION" -ge 16000 ]; then
+            echo "The $CHANNEL counter $CHANNEL_REVISION has reached the channel's 16000 revisions: its assembly version would pass the next channel's" >&2
+            exit 1
+          fi
+          # a prerelease has the assembly version of the version it leads to, below the release's, which has the highest revision there is
+          packageVersion="${MAJOR}.${MINOR}.${next}-${CHANNEL}.${CHANNEL_REVISION}"
+          assemblyVersion="${MAJOR}.${MINOR}.${next}.$((offset + CHANNEL_REVISION))"
+        else
+          packageVersion="${MAJOR}.${MINOR}.${next}"
+          assemblyVersion="${MAJOR}.${MINOR}.${next}.65534"
+        fi
+        echo "Package version: $packageVersion"
+        echo "Assembly version: $assemblyVersion"
+        mkdir -p "$(Build.ArtifactStagingDirectory)"
+        echo "$packageVersion" > "$(Build.ArtifactStagingDirectory)/package-version.txt"
+        echo "##vso[task.setvariable variable=app_version]$packageVersion"
+        echo "##vso[task.setvariable variable=assembly_version]$assemblyVersion"
+        # the run takes the version's name on a publishing branch; another keeps the name of its branch (the job NameRun)
+        if [ "$PUBLISH_PACKAGES" = "True" ]; then
+          echo "##vso[build.updatebuildnumber]$packageVersion"
+        fi
+      displayName: 'Calculate versions from git tags'
+      env:
+        PUBLISH_PACKAGES: $(publishPackages)
+        MAJOR: $(major)
+        MINOR: $(minor)
+        CHANNEL_REVISION: $(channelRevision)
+        CHANNEL: $(channel)
+    # A version is published from a publishing branch only when something that goes into the packages changed (packagedPaths): since the latest release,
+    # and since the last run of the branch that published (its tag published, which the stage Publish writes), which is all there is before the first
+    # release; so a change to the docs, the tests or the tools alone publishes no package with nothing new in it. And a prerelease is not published when
+    # nothing that goes into the packages changed since a commit that any branch published (a copy of another channel's under a higher version), or when
+    # it would come after a later channel has published the same version.
+    - bash: |
+        set -euo pipefail
+        publish=true
+        reason=''
+        read -r -a packaged <<< "$PACKAGED_PATHS"
+        latest=$(
+          git tag -l "v${MAJOR}.${MINOR}.*" \
+            | grep -E "^v${MAJOR}\\.${MINOR}\\.[0-9]+$" \
+            | sort -t. -k3 -n | tail -1 || true
+        )
+        if [ "$PUBLISH_PACKAGES" != "True" ]; then
+          publish=false
+        elif [ -n "$latest" ] && git diff --quiet "$latest" HEAD -- "${packaged[@]}"; then
+          publish=false
+          reason="nothing that goes into the packages changed since the release ${latest#v}"
+        fi
+        # the last run of this branch that published; a commit that is not in the history (after a force push) is not compared with
+        if [ "$publish" = true ]; then
+          if ! runs=$(curl -fsS --retry 3 -H "Authorization: Bearer $SYSTEM_ACCESSTOKEN" "${COLLECTION_URI}${PROJECT_ID}/_apis/build/builds?definitions=${DEFINITION_ID}&branchName=${SOURCE_BRANCH}&tagFilters=published&queryOrder=startTimeDescending&\$top=1&api-version=7.1"); then
+            echo "##vso[task.logissue type=error]The runs of this pipeline could not be read, to find the last one that published"
+            exit 1
+          fi
+          base=$(echo "$runs" | python3 -c 'import json, sys; runs = json.load(sys.stdin)["value"]; print(runs[0]["sourceVersion"] if runs else "")')
+          if [ -n "$base" ] && git cat-file -e "${base}^{commit}" 2>/dev/null && git diff --quiet "$base" HEAD -- "${packaged[@]}"; then
+            publish=false
+            reason="nothing that goes into the packages changed since ${base:0:10}, the last commit of ${SOURCE_BRANCH#refs/heads/} that published"
+          fi
+        fi
+        # a prerelease, not when nothing that goes into the packages changed since a commit that a later channel (or the stable branch) published, as alpha
+        # with only minor raised after the release candidate (Herreruud.Framework, 5.1.0-alpha.1 was 5.0.0-rc.1): a copy under a higher version, which a
+        # consumer that floats over prereleases takes, and keeps. Not an earlier channel's, which is a promotion (alpha merged into beta brings what alpha
+        # published). The last run that published of each later branch, asked for one by one, as a window of the recent runs of every branch loses the
+        # later ones behind a series of earlier ones; a commit that is not in this checkout is fetched, or left out with a warning
+        if [ -n "$CHANNEL" ] && [ "$publish" = true ]; then
+          channels=(alpha beta preview release-candidate main master)
+          later=()
+          for ((i = ${#channels[@]} - 1; i >= 0; i--)); do
+            [ "${channels[$i]}" = "${SOURCE_BRANCH#refs/heads/}" ] && break
+            later=("${channels[$i]}" "${later[@]}")
+          done
+          for branch in "${later[@]}"; do
+            if ! runs=$(curl -fsS --retry 3 -H "Authorization: Bearer $SYSTEM_ACCESSTOKEN" "${COLLECTION_URI}${PROJECT_ID}/_apis/build/builds?definitions=${DEFINITION_ID}&branchName=refs/heads/${branch}&tagFilters=published&queryOrder=startTimeDescending&\$top=1&api-version=7.1"); then
+              echo "##vso[task.logissue type=error]The runs of this pipeline could not be read, to find the last commit that $branch published"
+              exit 1
+            fi
+            commit=$(echo "$runs" | python3 -c 'import json, sys; runs = json.load(sys.stdin)["value"]; print(runs[0]["sourceVersion"] if runs else "")')
+            [ -n "$commit" ] || continue
+            if ! git cat-file -e "${commit}^{commit}" 2>/dev/null && ! git fetch -q origin "$commit" 2>/dev/null; then
+              echo "##vso[task.logissue type=warning]${commit:0:10}, the last commit that $branch published, could not be fetched, and is not compared with"
+              continue
+            fi
+            if git diff --quiet "$commit" HEAD -- "${packaged[@]}"; then
+              publish=false
+              reason="nothing that goes into the packages changed since ${commit:0:10}, which $branch published"
+              break
+            fi
+          done
+        fi
+        if [ -n "$CHANNEL" ] && [ "$publish" = true ]; then
+          patch="${APP_VERSION%%-*}"
+          patch="${patch##*.}"
+          if ! index=$(curl -fsSL --retry 3 "$FEED_INDEX"); then
+            echo "##vso[task.logissue type=error]The feed $FEED_INDEX could not be read, to find the published versions of $PACKAGE_NAME"
+            exit 1
+          fi
+          base=$(echo "$index" | python3 -c 'import json, sys; print(next(r["@id"] for r in json.load(sys.stdin)["resources"] if r["@type"].startswith("PackageBaseAddress")))')
+          versions=$(mktemp)
+          status=$(curl -sSL --retry 3 -o "$versions" -w '%{http_code}' "${base%/}/${PACKAGE_NAME,,}/index.json")
+          case "$status" in
+            200) ;;
+            404) echo '{"versions": []}' > "$versions" ;;
+            *)
+              echo "##vso[task.logissue type=error]The feed answered $status when asked for the published versions of $PACKAGE_NAME"
+              exit 1 ;;
+          esac
+          rank() {
+            case "$1" in
+              alpha) echo 1 ;;
+              beta) echo 2 ;;
+              preview) echo 3 ;;
+              rc) echo 4 ;;
+              *) echo 0 ;;
+            esac
+          }
+          own=$(rank "$CHANNEL")
+          later=''
+          laterRank=$own
+          while read -r version; do
+            if [ "$version" = "${MAJOR}.${MINOR}.${patch}" ]; then
+              later=$version
+              laterRank=5
+            elif [[ "$version" == "${MAJOR}.${MINOR}.${patch}-"* ]]; then
+              label="${version#*-}"
+              label="${label%%.*}"
+              if [ "$(rank "$label")" -gt "$laterRank" ]; then
+                later=$version
+                laterRank=$(rank "$label")
+              fi
+            fi
+          done < <(python3 -c 'import json, sys; print("\n".join(json.load(open(sys.argv[1]))["versions"]))' "$versions")
+          if [ -n "$later" ]; then
+            publish=false
+            reason="the feed already has $later, which comes after it"
+          fi
+        fi
+        if [ "$publish" = true ]; then
+          echo "$APP_VERSION is published"
+        elif [ "$PUBLISH_PACKAGES" != "True" ]; then
+          echo "$APP_VERSION is built and tested; ${SOURCE_BRANCH#refs/heads/} is not a branch that publishes"
+        else
+          echo "##vso[task.logissue type=warning]$APP_VERSION is built and tested, and not published: $reason."
+          echo "##vso[build.updatebuildnumber]${APP_VERSION}-not-published"
+        fi
+        echo "##vso[task.setvariable variable=publish;isOutput=true]$publish"
+      name: decide
+      displayName: 'Decide whether to publish'
+      env:
+        MAJOR: $(major)
+        MINOR: $(minor)
+        CHANNEL: $(channel)
+        APP_VERSION: $(app_version)
+        PACKAGE_NAME: $(packageName)
+        FEED_INDEX: $(feedIndex)
+        PACKAGED_PATHS: $(packagedPaths)
+        PUBLISH_PACKAGES: $(publishPackages)
+        SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+        COLLECTION_URI: $(System.CollectionUri)
+        PROJECT_ID: $(System.TeamProjectId)
+        DEFINITION_ID: $(System.DefinitionId)
+        SOURCE_BRANCH: $(Build.SourceBranch)
+    # where a package builds an npm bundle (Abstractions.Build.Npm), with the major version of .node-version: the pack builds the bundle
+    - task: UseNode@1
+      displayName: 'Use Node 26'
+      inputs:
+        version: '26.x'
+    - task: UseDotNet@2
+      displayName: 'Use latest .NET (11)'
+      inputs:
+        version: 11.0.x
+        includePreviewVersions: true
+    # every project in src/ is a package. A stable version that depends on a prerelease, but of a .NET not yet released in its framework's group, fails here on the
+    # stable branch and in a pull request into it (the toolchain's ABSTOOL006)
+    - task: DotNetCoreCLI@2
+      displayName: 'Pack the packages'
+      inputs:
+        command: pack
+        configuration: $(configuration)
+        versioningScheme: byEnvVar
+        versionEnvVar: app_version
+        buildProperties: 'Version=$(app_version);AssemblyVersion=$(assembly_version);FileVersion=$(assembly_version);InformationalVersion=$(app_version);ci_build=azure'
+        packagesToPack: 'src/*/*.csproj'
+        outputDir: '$(Build.ArtifactStagingDirectory)/packages'
+    # The documentation library, for the documentation sites: a package of its own, with the same version, into a folder of its own, as it goes to the feed
+    # of the documentation, not with the packages. TODO the documentation library's project
+    - task: DotNetCoreCLI@2
+      displayName: 'Pack the documentation package'
+      inputs:
+        command: pack
+        configuration: $(configuration)
+        versioningScheme: byEnvVar
+        versionEnvVar: app_version
+        buildProperties: 'Version=$(app_version);AssemblyVersion=$(assembly_version);FileVersion=$(assembly_version);InformationalVersion=$(app_version);ci_build=azure'
+        packagesToPack: 'tools/Example.Documentation/Example.Documentation.csproj'
+        outputDir: '$(Build.ArtifactStagingDirectory)/documentation'
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish NuGet artifact'
+      inputs:
+        targetPath: '$(Build.ArtifactStagingDirectory)'
+        artifact: nupkgs
+
+  - job: UnitTests
+    displayName: 'Run unit tests'
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+    # only where the tests need Node (as build tests that run npm), with the major version of .node-version
+    - task: UseNode@1
+      displayName: 'Use Node 26'
+      inputs:
+        version: '26.x'
+    # TODO the runtimes of the test projects' older target frameworks, as the SDK has only its own (on Linux, UseDotNet@2 points DOTNET_ROOT at its own
+    # folder): a step each, before the SDK, or the tests of those target frameworks do not run
+    - task: UseDotNet@2
+      displayName: 'Use the .NET 9 runtime'
+      inputs:
+        packageType: runtime
+        version: 9.0.x
+    - task: UseDotNet@2
+      displayName: 'Use the .NET 10 runtime'
+      inputs:
+        packageType: runtime
+        version: 10.0.x
+    - task: UseDotNet@2
+      displayName: 'Use latest .NET (11)'
+      inputs:
+        version: 11.0.x
+        includePreviewVersions: true
+    # Microsoft.Testing.Platform's own arguments, not the task's publishTestResults, which passes VSTest's where its version does not detect the platform:
+    # each test project, its results as TRX, published by the step after, also when a test fails. Every project runs, also after one that fails, and the
+    # step fails at the end; and it fails, saying so, where no project matches the pattern
+    - bash: |
+        shopt -s nullglob
+        projects=(tests/*/Tests.*.UnitTests*.csproj)
+        if [ ${#projects[@]} -eq 0 ]; then
+          echo "##vso[task.logissue type=error]No test project matches tests/*/Tests.*.UnitTests*.csproj"
+          exit 1
+        fi
+        status=0
+        for project in "${projects[@]}"; do
+          dotnet test --project "$project" -c "$(configuration)" --report-trx --results-directory "$(Agent.TempDirectory)/TestResults" || status=1
+        done
+        exit $status
+      displayName: 'Run unit tests'
+    - task: PublishTestResults@2
+      displayName: 'Publish test results'
+      condition: succeededOrFailed()
+      inputs:
+        testResultsFormat: VSTest
+        testResultsFiles: '**/*.trx'
+        searchFolder: '$(Agent.TempDirectory)/TestResults'
+
+- stage: Publish
+  displayName: 'Publish packages'
+  dependsOn: BuildAndTest
+  condition: and(succeeded(), eq(variables['publishPackages'], 'True'), eq(dependencies.BuildAndTest.outputs['Pack.decide.publish'], 'true'))
+  jobs:
+  - job: Push
+    displayName: 'Push packages to the public feed'
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+    - checkout: self
+      persistCredentials: true
+      fetchDepth: 0
+      fetchTags: true
+    - task: DownloadPipelineArtifact@2
+      displayName: 'Download NuGet artifact'
+      inputs:
+        artifact: nupkgs
+        path: '$(Build.ArtifactStagingDirectory)'
+    # Tag before pushing: a tag without packages only skips a version, packages without a tag would make the next run calculate the same version again
+    - bash: |
+        set -euo pipefail
+        if [ "$(Build.SourceBranch)" != "refs/heads/main" ]; then
+          echo "Prerelease package published; no release tag."
+          exit 0
+        fi
+        version=$(cat "$(Build.ArtifactStagingDirectory)/package-version.txt")
+        git tag "v${version}"
+        git -c http.extraheader="AUTHORIZATION: bearer ${SYSTEM_ACCESSTOKEN}" push origin "v${version}"
+      displayName: 'Tag the main release'
+      env:
+        SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+    - task: DotNetCoreCLI@2
+      displayName: 'Push the packages to the public feed'
+      inputs:
+        command: push
+        packagesToPush: '$(Build.ArtifactStagingDirectory)/packages/*.nupkg'
+        nuGetFeedType: internal
+        publishVstsFeed: '$(publicFeed)'
+    - task: DotNetCoreCLI@2
+      displayName: 'Push the documentation package to the feed of the documentation'
+      inputs:
+        command: push
+        packagesToPush: '$(Build.ArtifactStagingDirectory)/documentation/*.nupkg'
+        nuGetFeedType: internal
+        publishVstsFeed: '$(documentationFeed)'
+    # the run that published, which the decide step of the next run of the branch compares what goes into the packages with
+    - bash: echo "##vso[build.addbuildtag]published"
+      displayName: 'Tag the run published'
+
+# nuget.org, from preview on: every package of nugetOrgPackages, with the service connection NuGet (an API key of the account
+# that owns the ids). On Windows, as NuGetCommand@2 needs Mono on Linux. TODO the name of the service connection, in publishFeedCredentials below.
+- stage: NuGetOrg
+  displayName: 'Publish to nuget.org'
+  dependsOn: Publish
+  condition: and(succeeded(), eq(variables['publishToNuGetOrg'], 'True'))
+  jobs:
+  - job: NuGetOrg
+    displayName: 'Push the public packages to nuget.org'
+    pool:
+      vmImage: windows-latest
+    steps:
+    - checkout: none
+    - task: DownloadPipelineArtifact@2
+      displayName: 'Download NuGet artifact'
+      inputs:
+        artifact: nupkgs
+        path: '$(Build.ArtifactStagingDirectory)'
+    # Only the packages of nugetOrgPackages that nuget.org does not have yet, by the id in their nuspec, so that the stage can run again after a push that
+    # stopped half way: NuGetCommand@2 fails on a package that is there (409), and does not push the ones after it. nuget.org lists a package only once it
+    # has validated it, some minutes after the push, so run the stage again after about 15 minutes.
+    - pwsh: |
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $ids = $env:NUGET_ORG_PACKAGES -split ';'
+        $folder = Join-Path $env:AGENT_TEMPDIRECTORY 'nuget-push'
+        New-Item -ItemType Directory -Force $folder | Out-Null
+        $count = 0
+        foreach ($package in Get-ChildItem (Join-Path $env:BUILD_ARTIFACTSTAGINGDIRECTORY 'packages') -Filter '*.nupkg') {
+            $zip = [IO.Compression.ZipFile]::OpenRead($package.FullName)
+            try {
+                $entry = $zip.Entries | Where-Object { $_.FullName -notmatch '/' -and $_.Name -like '*.nuspec' } | Select-Object -First 1
+                $reader = [IO.StreamReader]::new($entry.Open())
+                [xml]$nuspec = $reader.ReadToEnd()
+                $reader.Dispose()
+            }
+            finally { $zip.Dispose() }
+            $id = $nuspec.package.metadata.id; $version = $nuspec.package.metadata.version
+            if ($ids -notcontains $id) { Write-Host "$id is not published to nuget.org"; continue }
+            $index = Invoke-RestMethod "https://api.nuget.org/v3-flatcontainer/$($id.ToLowerInvariant())/index.json" -SkipHttpErrorCheck -StatusCodeVariable status
+            if ($status -eq 200 -and $index.versions -contains $version.ToLowerInvariant()) { Write-Host "$id $version is on nuget.org already"; continue }
+            if ($status -ne 200 -and $status -ne 404) { Write-Host "##vso[task.logissue type=error]Could not read the versions of $id on nuget.org (HTTP $status)"; exit 1 }
+            Write-Host "$id $version is pushed"
+            Copy-Item $package.FullName $folder
+            $count++
+        }
+        Write-Host "##vso[task.setvariable variable=packagesToPush]$count"
+      displayName: 'Leave out the packages that nuget.org has, or does not get'
+      env:
+        NUGET_ORG_PACKAGES: $(nugetOrgPackages)
+    - task: NuGetCommand@2
+      displayName: 'Push to nuget.org'
+      condition: and(succeeded(), ne(variables['packagesToPush'], '0'))
+      inputs:
+        command: push
+        packagesToPush: '$(Agent.TempDirectory)/nuget-push/*.nupkg'
+        nuGetFeedType: external
+        publishFeedCredentials: 'NuGet'
