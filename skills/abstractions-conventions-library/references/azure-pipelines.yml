@@ -376,23 +376,23 @@ stages:
       displayName: 'Use Node 26'
       inputs:
         version: '26.x'
-    # TODO the runtimes of the test projects' older target frameworks, as the SDK has only its own (on Linux, UseDotNet@2 points DOTNET_ROOT at its own
-    # folder): a step each, before the SDK, or the tests of those target frameworks do not run
-    - task: UseDotNet@2
-      displayName: 'Use the .NET 9 runtime'
-      inputs:
-        packageType: runtime
-        version: 9.0.x
-    - task: UseDotNet@2
-      displayName: 'Use the .NET 10 runtime'
-      inputs:
-        packageType: runtime
-        version: 10.0.x
     - task: UseDotNet@2
       displayName: 'Use latest .NET (11)'
       inputs:
         version: 11.0.x
         includePreviewVersions: true
+    # TODO the channels of the test projects' older target frameworks, as the SDK has only its own runtimes: their ASP.NET Core runtimes, which bring
+    # .NET's own, into the SDK's folder (UseDotNet@2 points DOTNET_ROOT at it), or the tests of those target frameworks do not run. Not UseDotNet@2's
+    # packageType runtime, which is .NET's alone: a test project that uses ASP.NET Core (a package of Blazor components or of a server, bUnit) then does
+    # not start on them ("You must install or update .NET", Microsoft.AspNetCore.App)
+    - bash: |
+        set -euo pipefail
+        curl -sSL --retry 3 https://dot.net/v1/dotnet-install.sh -o "$(Agent.TempDirectory)/dotnet-install.sh"
+        for channel in 9.0 10.0; do
+          bash "$(Agent.TempDirectory)/dotnet-install.sh" --channel "$channel" --runtime aspnetcore --install-dir "$(Agent.ToolsDirectory)/dotnet"
+        done
+        dotnet --list-runtimes
+      displayName: 'Use the runtimes of .NET 9 and 10'
     # Microsoft.Testing.Platform's own arguments, not the task's publishTestResults, which passes VSTest's where its version does not detect the platform:
     # each test project, its results as TRX, published by the step after, also when a test fails. Every project runs, also after one that fails, and the
     # step fails at the end; and it fails, saying so, where no project matches the pattern

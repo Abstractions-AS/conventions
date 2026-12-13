@@ -2,7 +2,17 @@
 
 What changes for the people who use the packages: what you can do now, what behaves differently, and what to change.
 
-## Unreleased
+## 1.0.1 (2026-12-13)
+
+### Fixed
+
+- **The reference pipeline runs the tests of the older target frameworks of a library that uses ASP.NET Core** (`abstractions-conventions-library`,
+  the job `UnitTests` of `references/azure-pipelines.yml`): it installed their runtimes with `UseDotNet@2`'s `packageType: runtime`, which is .NET's
+  own alone, so a test project of Blazor components, a server's package or bUnit did not start on net9.0 and net10.0 ("You must install or update
+  .NET", `Microsoft.AspNetCore.App`), and the run failed with `Zero tests ran`. It now installs their ASP.NET Core runtimes, which bring .NET's own, with
+  `dotnet-install.sh`, after the SDK, into its folder. **What to change**: in a pipeline made from the reference, replace the `UseDotNet@2` steps of the
+  older runtimes with the step `Use the runtimes of .NET 9 and 10`, after the step of the SDK; a library whose tests do not use ASP.NET Core can keep
+  them.
 
 ## 1.0.0 (2026-12-05)
 
